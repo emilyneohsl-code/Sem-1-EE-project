@@ -1,0 +1,277 @@
+// RC car: go up the ramp, show the ramp angle, stop 4 s at the top, spin 360 degrees. That's all.
+// No MPU6050 library, only Wire.h. The motors are only switched fully ON or OFF (HIGH / LOW).
+// Wiring: MPU6050 SDA -> A4, SCL -> A5, VCC -> 5V, GND -> GND
+// MPU6050 mounting: chip flat, component side up, X arrow pointing to the FRONT of the car.
+// Start the car on flat ground, just before the ramp, pointing at it.
+#include <LiquidCrystal.h>
+#include <Wire.h>
+
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+
+// ---------- Pins ----------
+// The car drove backwards with the normal pins, so forward and reverse are swapped here.
+// (The other fix: swap the two wires of each motor on the L298N and use 11 / 2 / 12 / 3 again.)
+const int LEFT_PIN  = 2;    // left motor forward  (L298N IN2)
+const int LEFT_REV  = 11;   // left motor reverse  (L298N IN1)
+const int RIGHT_PIN = 3;    // right motor forward (L298N IN4)
+const int RIGHT_REV = 12;   // right motor reverse (L298N IN3)
+const int IR_LEFT   = A1;   // line sensors: LOW = black
+const int IR_RIGHT  = A2;
+
+const int MPU_ADDR = 0x68;
+const float GYRO_LSB = 32.8;      // gyro units per degree/second at the +-1000 deg/s range
+
+// ---------- Settings to tune ----------
+const float PITCH_SIGN  = 1.0;    // flip to -1.0 if lifting the nose shows a negative angle on the screen
+const float RAMP_ON_DEG = 8.0;    // angle above this = the car is on the ramp
+const float TOP_DEG     = 3.0;    // angle below this while on the ramp = flat top reached
+const float SPIN_DEG    = 340.0;  // stop the spin at this angle (use the value from the spin test)
+const int TOP_ROLL_MS   = 300;    // keep driving this long after the top is detected
+const float TAU         = 0.5;    // seconds: the angle follows the gyro for fast changes and the accelerometer slowly
+
+// ---------- MPU6050 values ----------
+float pitch = 0;                  // tilt in degrees, nose up = positive (0 = the position at calibration)
+float yaw = 0;                    // how far the car has turned in total (degrees)
+float pitchRef = 0;               // accelerometer tilt measured at calibration
+float pitchOffset = 0;            // pitch at the moment SELECT is pressed: the start counts as 0
+float gyroBiasY = 0, gyroBiasZ = 0;   // what the gyro reads when the car stands still
+unsigned long lastUs = 0;
+
+// ================= Motors: only HIGH and LOW =================
+void forward() {
+  digitalWrite(LEFT_PIN, HIGH);  digitalWrite(LEFT_REV, LOW);
+  digitalWrite(RIGHT_PIN, HIGH); digitalWrite(RIGHT_REV, LOW);
+}
+
+void turnLeft() {                 // only the right wheel drives
+  digitalWrite(LEFT_PIN, LOW);   digitalWrite(LEFT_REV, LOW);
+  digitalWrite(RIGHT_PIN, HIGH); digitalWrite(RIGHT_REV, LOW);
+}
+
+void turnRight() {                // only the left wheel drives
+  digitalWrite(LEFT_PIN, HIGH);  digitalWrite(LEFT_REV, LOW);
+  digitalWrite(RIGHT_PIN, LOW);  digitalWrite(RIGHT_REV, LOW);
+}
+
+void spinRight() {                // left wheel forward, right wheel backward = turn on the spot
+  digitalWrite(LEFT_PIN, HIGH);  digitalWrite(LEFT_REV, LOW);
+  digitalWrite(RIGHT_PIN, LOW);  digitalWrite(RIGHT_REV, HIGH);
+}
+
+void stopCar() {
+  digitalWrite(LEFT_PIN, LOW);   digitalWrite(LEFT_REV, LOW);
+  digitalWrite(RIGHT_PIN, LOW);  digitalWrite(RIGHT_REV, LOW);
+}
+
+// Drive forward and steer back to the black line (LOW = black).
+// To drive straight without the line sensors, use forward() instead.
+void followLine() {
+  bool l = (digitalRead(IR_LEFT) == LOW);     // black under the left sensor: the line is on the left
+  bool r = (digitalRead(IR_RIGHT) == LOW);
+  if (l && !r)      turnLeft();
+  else if (r && !l) turnRight();
+  else              forward();
+}
+
+// ================= MPU6050 (Wire.h only) =================
+void mpuWrite(byte reg, byte val) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission(true);
+}
+
+int16_t read16() {                            // two bytes -> one number
+  uint8_t hi = Wire.read();
+  uint8_t lo = Wire.read();
+  return (int16_t)(((uint16_t)hi << 8) | lo);
+}
+
+// Reads the accelerometer (ax, ay, az) and the gyro (gy, gz). Returns false if the read failed.
+bool readImu(int16_t &ax, int16_t &ay, int16_t &az, int16_t &gy, int16_t &gz) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);                           // first data register
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)14, (uint8_t)true) != 14) return false;
+  ax = read16();
+  ay = read16();
+  az = read16();
+  read16();                                   // temperature (not used)
+  read16();                                   // gyro X (not used)
+  gy = read16();
+  gz = read16();
+  return true;
+}
+
+// Tilt from gravity: nose up = positive
+float accelPitch(int16_t ax, int16_t ay, int16_t az) {
+  float fy = ay, fz = az;
+  return PITCH_SIGN * atan2((float)ax, sqrt(fy * fy + fz * fz)) * RAD_TO_DEG;
+}
+
+// Car must stand still: measures the gyro zero offsets and the starting tilt, with a progress screen
+bool calibrateImu() {
+  lcd.clear();
+  lcd.print("Calibrating MPU");
+  float sy = 0, sz = 0, sp = 0;
+  int n = 0;
+  for (int i = 0; i < 1000; i++) {
+    int16_t ax, ay, az, gy, gz;
+    if (readImu(ax, ay, az, gy, gz)) {
+      sy += gy;
+      sz += gz;
+      sp += accelPitch(ax, ay, az);
+      n++;
+    }
+    if (i % 50 == 0) {
+      lcd.setCursor(0, 1);
+      lcd.print("Keep still ");
+      lcd.print(i / 10);
+      lcd.print("%  ");
+    }
+    delay(3);
+  }
+  if (n < 500) return false;
+  gyroBiasY = sy / n;
+  gyroBiasZ = sz / n;
+  pitchRef = sp / n;
+  pitch = 0;
+  yaw = 0;
+  lastUs = micros();
+  return true;
+}
+
+// Call this again and again.
+// pitch: the gyro handles fast changes, the accelerometer slowly corrects it (so it cannot drift)
+// yaw:   turning speed x time passed = angle turned, added up
+void updateImu() {
+  int16_t ax, ay, az, gy, gz;
+  if (!readImu(ax, ay, az, gy, gz)) return;
+  unsigned long now = micros();
+  float dt = (now - lastUs) / 1000000.0;      // seconds since the last call
+  lastUs = now;
+
+  float pitchRate = -PITCH_SIGN * (gy - gyroBiasY) / GYRO_LSB;     // degrees per second, nose up = positive
+  float accP = accelPitch(ax, ay, az) - pitchRef;
+  float k = TAU / (TAU + dt);
+  pitch = k * (pitch + pitchRate * dt) + (1.0 - k) * accP;
+
+  yaw += ((gz - gyroBiasZ) / GYRO_LSB) * dt;
+}
+
+float readAngle() {                           // ramp angle: 0 at the start position
+  return pitch - pitchOffset;
+}
+
+// ================= Setup =================
+void setup() {
+  lcd.begin(16, 2);
+  pinMode(LEFT_PIN, OUTPUT);
+  pinMode(LEFT_REV, OUTPUT);
+  pinMode(RIGHT_PIN, OUTPUT);
+  pinMode(RIGHT_REV, OUTPUT);
+  pinMode(IR_LEFT, INPUT);
+  pinMode(IR_RIGHT, INPUT);
+  stopCar();
+
+  Wire.begin();
+  Wire.setClock(400000L);
+  Wire.beginTransmission(MPU_ADDR);           // is the MPU6050 there?
+  if (Wire.endTransmission() != 0) {
+    lcd.print("MPU6050 error");
+    lcd.setCursor(0, 1);
+    lcd.print("check SDA / SCL");
+    while (true) {}
+  }
+  mpuWrite(0x6B, 0x01);                       // wake up
+  mpuWrite(0x1B, 0x10);                       // gyro range +-1000 deg/s
+  delay(100);
+
+  if (!calibrateImu()) {
+    lcd.clear();
+    lcd.print("Calibration");
+    lcd.setCursor(0, 1);
+    lcd.print("failed");
+    while (true) {}
+  }
+  lcd.clear();
+  lcd.print("MPU calibrated");
+  delay(1000);
+  lcd.clear();
+}
+
+// ================= The whole run, in order =================
+void loop() {
+  // 1. Show the pitch until SELECT is pressed. Lifting the nose must make it positive.
+  while (true) {
+    updateImu();
+    lcd.setCursor(0, 0);
+    lcd.print("Pitch: ");
+    lcd.print(pitch, 1);
+    lcd.print(" deg  ");
+    lcd.setCursor(0, 1);
+    lcd.print("SELECT to start ");
+    int btn = analogRead(A0);
+    if (btn > 600 && btn < 850) break;
+    delay(100);
+  }
+  pitchOffset = pitch;                        // the start position counts as 0 degrees
+  lcd.clear();
+
+  // 2. Drive towards the ramp until the angle goes up: the car is climbing.
+  //    The first 1.5 s are ignored, because speeding up tilts the sensor.
+  unsigned long t0 = millis();
+  while (millis() - t0 < 1500 || readAngle() < RAMP_ON_DEG) {
+    updateImu();
+    followLine();
+  }
+
+  // 3. On the ramp: keep climbing, average the angle and show it on the LCD.
+  //    When the angle changes again (back to flat), the car is on the top.
+  float sum = 0;
+  long n = 0;
+  float rampAngle = 0;
+  unsigned long rampStart = millis();
+  unsigned long lastShow = 0;
+  while (millis() - rampStart < 800 || readAngle() > TOP_DEG) {
+    updateImu();
+    followLine();
+    float a = readAngle();
+    if (millis() - rampStart > 400 && a > RAMP_ON_DEG * 0.6) {   // skip the first 0.4 s: the angle is still settling
+      sum += a;
+      n++;
+      rampAngle = sum / n;
+    }
+    if (millis() - lastShow > 300) {
+      lastShow = millis();
+      lcd.setCursor(0, 0);
+      lcd.print("Ramp: ");
+      lcd.print(rampAngle, 1);
+      lcd.print(" deg   ");
+    }
+  }
+  lcd.setCursor(0, 0);                        // show the final average on the screen
+  lcd.print("Ramp: ");
+  lcd.print(rampAngle, 1);
+  lcd.print(" deg   ");
+
+  // 4. Top: roll on a little so the whole car is on the flat top, then stop for 4 seconds.
+  unsigned long t1 = millis();
+  while (millis() - t1 < TOP_ROLL_MS) {
+    updateImu();
+    followLine();
+  }
+  stopCar();
+  t1 = millis();
+  while (millis() - t1 < 4000) updateImu();
+
+  // 5. Rotate 360 degrees on the spot. yaw is how far the car has turned.
+  float z0 = yaw;
+  t1 = millis();
+  spinRight();
+  while (fabs(yaw - z0) < SPIN_DEG && millis() - t1 < 6000) updateImu();
+  stopCar();
+
+  // 6. That's all: stay stopped, the ramp angle stays on the LCD.
+  while (true) {}
+}
